@@ -1,7 +1,7 @@
 {
   "name": "3D - Finanzplaner",
   "short_name": "3D Finanzplaner",
-  "description": "Lokale Finanzplanung für den persönlichen Beraterbestand",
+  "description": "Persönliche Finanzplanung mit lokalem Speicher und OneDrive-Gerätewechsel",
   "lang": "de-DE",
   "id": "./",
   "start_url": "./?source=app",

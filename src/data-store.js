@@ -4,6 +4,8 @@ export const DATABASE_SCHEMA_VERSION = "1.0";
 
 const STORE_NAMES = ["cases", "drafts", "versions", "auditEvents", "scenarios", "exportHistory", "settings"];
 const localStorageLocks = new Map();
+const LOCAL_ONLY_SETTING_KEYS = new Set(["syncDirectoryHandle", "oneDriveSyncConfig", "oneDriveSyncState"]);
+const LOCAL_ONLY_SETTING_PREFIXES = ["oneDrive:", "cloudSync:"];
 
 export class DataConflictError extends Error {
   constructor(message, details = {}) {
@@ -125,6 +127,51 @@ async function workspaceHash(payload) {
   const snapshot = cloneValue(payload);
   if (snapshot.manifest) delete snapshot.manifest.contentHash;
   return calculateContentHash(snapshot);
+}
+
+async function workspaceDataHash(payload) {
+  const snapshot = cloneValue(payload);
+  if (snapshot.manifest) {
+    delete snapshot.manifest.contentHash;
+    delete snapshot.manifest.dataHash;
+    delete snapshot.manifest.exportedAt;
+  }
+  return calculateContentHash(snapshot);
+}
+
+function isPortableSetting(setting) {
+  const key = String(setting?.key || "");
+  return Boolean(key)
+    && !LOCAL_ONLY_SETTING_KEYS.has(key)
+    && !LOCAL_ONLY_SETTING_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function recordTimestamp(record) {
+  const timestamp = Date.parse(record?.updatedAt || record?.createdAt || "");
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function preferIncomingRecord(localRecord, incomingRecord) {
+  const timestampDifference = recordTimestamp(incomingRecord) - recordTimestamp(localRecord);
+  if (timestampDifference !== 0) return timestampDifference > 0;
+  return stableStringify(incomingRecord) > stableStringify(localRecord);
+}
+
+async function verifyWorkspacePayload(payload) {
+  if (payload?.manifest?.format !== "finanzplanung-workspace" || payload.manifest.schemaVersion !== DATABASE_SCHEMA_VERSION || !Array.isArray(payload.cases)) throw new Error("Ungültige Arbeitsplatzsicherung");
+  if (!/^[a-f0-9]{64}$/i.test(String(payload.manifest.contentHash || ""))) throw new Error("Arbeitsplatzsicherung besitzt keine verifizierbare SHA-256-Prüfsumme");
+  const actualWorkspaceHash = await workspaceHash(payload);
+  if (actualWorkspaceHash !== payload.manifest.contentHash) throw new Error("Prüfsumme der Arbeitsplatzsicherung stimmt nicht");
+  if (payload.manifest.dataHash && await workspaceDataHash(payload) !== payload.manifest.dataHash) throw new Error("Datenprüfsumme der Arbeitsplatzsicherung stimmt nicht");
+  if (Number(payload.manifest.caseCount) !== payload.cases.length) throw new Error("Fallanzahl im Sicherungsmanifest stimmt nicht");
+  for (const record of payload.cases) {
+    if (!record?.id || record.id !== record.caseId || record.plan?.caseVersionId !== record.id) throw new Error("Arbeitsplatzsicherung enthält eine ungültige Aktenreferenz");
+    if (await calculateContentHash(record.plan) !== record.contentHash) throw new Error(`Prüfsumme der Akte ${record.id} stimmt nicht`);
+  }
+  for (const version of payload.versions || []) {
+    if (!version?.id || !version.caseId || !version.plan || await calculateContentHash(version.plan) !== version.contentHash) throw new Error("Arbeitsplatzsicherung enthält eine beschädigte Version");
+  }
+  return payload;
 }
 
 class IndexedDbBackend {
@@ -461,14 +508,16 @@ export class FinanceDataStore {
     return this.queueWrite(async () => {
       const stores = ["cases", "drafts", "versions", "auditEvents", "scenarios", "exportHistory", "settings"];
       return this.runAtomic(stores, async (storage) => {
+        const deletedAt = new Date().toISOString();
         for (const storeName of ["versions", "auditEvents", "scenarios", "exportHistory"]) {
           const records = await storage.getAll(storeName);
           await storage.deleteMany(storeName, records.filter((record) => record.caseId === caseId).map((record) => record.id));
         }
         await storage.delete("drafts", caseId);
         await storage.delete("cases", caseId);
+        await storage.put("settings", { key: `deletedCase:${caseId}`, value: { caseId, deletedAt }, updatedAt: deletedAt });
         const activeCase = await storage.get("settings", "activeCaseId");
-        if (activeCase?.value === caseId) await storage.put("settings", { key: "activeCaseId", value: null, updatedAt: new Date().toISOString() });
+        if (activeCase?.value === caseId) await storage.put("settings", { key: "activeCaseId", value: null, updatedAt: deletedAt });
       });
     });
   }
@@ -533,6 +582,7 @@ export class FinanceDataStore {
     const scenario = await this.backend.get("scenarios", scenarioId);
     if (!scenario) return;
     await this.backend.delete("scenarios", scenarioId);
+    await this.setSetting(`deletedScenario:${scenarioId}`, { scenarioId, caseId: scenario.caseId, deletedAt: new Date().toISOString() });
     await this.addAuditEvent(scenario.caseId, "scenario.deleted", `Szenario gelöscht: ${scenario.name}`, { scenarioId });
   }
 
@@ -569,10 +619,11 @@ export class FinanceDataStore {
     const record = await this.getExport(exportId);
     if (!record) return;
     await this.backend.delete("exportHistory", exportId);
+    await this.setSetting(`deletedExport:${exportId}`, { exportId, caseId: record.caseId, deletedAt: new Date().toISOString() });
     await this.addAuditEvent(record.caseId, "export.deleted", `Export gelöscht: ${record.filename}`, { exportId });
   }
 
-  async exportWorkspace() {
+  async exportWorkspace(options = {}) {
     const [cases, drafts, versions, auditEvents, scenarios, exportHistory, settings] = await Promise.all([
       this.backend.getAll("cases"),
       this.backend.getAll("drafts"),
@@ -585,7 +636,9 @@ export class FinanceDataStore {
     const serializableSettings = settings.filter((setting) => {
       try { JSON.stringify(setting.value); return true; } catch { return false; }
     });
-    const serializedExports = await Promise.all(exportHistory.map(serializeExportRecord));
+    const serializedExports = options.includeExportContent === false
+      ? exportHistory.map((record) => ({ ...record, content: null, contentIncluded: false, contentExcluded: true }))
+      : await Promise.all(exportHistory.map(serializeExportRecord));
     const backup = {
       manifest: {
         format: "finanzplanung-workspace",
@@ -601,25 +654,15 @@ export class FinanceDataStore {
       auditEvents,
       scenarios,
       exportHistory: serializedExports,
-      settings: serializableSettings.filter((setting) => setting.key !== "syncDirectoryHandle")
+      settings: serializableSettings.filter(isPortableSetting)
     };
+    backup.manifest.dataHash = await workspaceDataHash(backup);
     backup.manifest.contentHash = await workspaceHash(backup);
     return backup;
   }
 
   async importWorkspace(payload) {
-    if (payload?.manifest?.format !== "finanzplanung-workspace" || payload.manifest.schemaVersion !== DATABASE_SCHEMA_VERSION || !Array.isArray(payload.cases)) throw new Error("Ungültige Arbeitsplatzsicherung");
-    if (!/^[a-f0-9]{64}$/i.test(String(payload.manifest.contentHash || ""))) throw new Error("Arbeitsplatzsicherung besitzt keine verifizierbare SHA-256-Prüfsumme");
-    const actualWorkspaceHash = await workspaceHash(payload);
-    if (actualWorkspaceHash !== payload.manifest.contentHash) throw new Error("Prüfsumme der Arbeitsplatzsicherung stimmt nicht");
-    if (Number(payload.manifest.caseCount) !== payload.cases.length) throw new Error("Fallanzahl im Sicherungsmanifest stimmt nicht");
-    for (const record of payload.cases) {
-      if (!record?.id || record.id !== record.caseId || record.plan?.caseVersionId !== record.id) throw new Error("Arbeitsplatzsicherung enthält eine ungültige Aktenreferenz");
-      if (await calculateContentHash(record.plan) !== record.contentHash) throw new Error(`Prüfsumme der Akte ${record.id} stimmt nicht`);
-    }
-    for (const version of payload.versions || []) {
-      if (!version?.id || !version.caseId || !version.plan || await calculateContentHash(version.plan) !== version.contentHash) throw new Error("Arbeitsplatzsicherung enthält eine beschädigte Version");
-    }
+    await verifyWorkspacePayload(payload);
     const existingCases = await this.listCases({ includeArchived: true });
     const conflicts = [];
     const acceptedCaseIds = new Set();
@@ -651,11 +694,178 @@ export class FinanceDataStore {
         }
       }
       for (const setting of payload.settings || []) {
-        if (!setting?.key || setting.key === "syncDirectoryHandle") continue;
+        if (!isPortableSetting(setting)) continue;
         await storage.put("settings", setting);
       }
     }));
     return { importedCases: acceptedCaseIds.size, skippedCases: payload.cases.length - acceptedCaseIds.size, conflicts };
+  }
+
+  async mergeWorkspace(payload, options = {}) {
+    await verifyWorkspacePayload(payload);
+    const incomingCollections = {
+      cases: payload.cases || [],
+      drafts: payload.drafts || [],
+      versions: payload.versions || [],
+      auditEvents: payload.auditEvents || [],
+      scenarios: payload.scenarios || [],
+      exportHistory: (payload.exportHistory || []).map(deserializeExportRecord),
+      settings: (payload.settings || []).filter(isPortableSetting)
+    };
+    const source = options.source || "cloud";
+    return this.queueWrite(async () => {
+      const localCollections = Object.fromEntries(await Promise.all(STORE_NAMES.map(async (storeName) => [storeName, await this.backend.getAll(storeName)])));
+      const maps = Object.fromEntries(STORE_NAMES.map((storeName) => [storeName, new Map(localCollections[storeName].map((record) => [storeName === "settings" ? record.key : record.id, record]))]));
+      const writes = Object.fromEntries(STORE_NAMES.map((storeName) => [storeName, new Map()]));
+      const deletes = Object.fromEntries(STORE_NAMES.map((storeName) => [storeName, new Set()]));
+      const conflicts = [];
+      let importedCases = 0;
+      let updatedCases = 0;
+
+      const stagePut = (storeName, record) => {
+        const key = storeName === "settings" ? record.key : record.id;
+        maps[storeName].set(key, record);
+        writes[storeName].set(key, record);
+        deletes[storeName].delete(key);
+      };
+      const stageDelete = (storeName, key) => {
+        maps[storeName].delete(key);
+        writes[storeName].delete(key);
+        deletes[storeName].add(key);
+      };
+      const preservePlan = async (caseId, plan, contentHash, label, createdAt) => {
+        if (!plan || !contentHash) return;
+        const alreadyStored = [...maps.versions.values()].some((version) => version.caseId === caseId && version.contentHash === contentHash);
+        if (alreadyStored) return;
+        stagePut("versions", {
+          id: `merge-version-${caseId}-${String(contentHash).slice(0, 24)}`,
+          caseId,
+          versionNumber: Number(plan.versionNumber || 0),
+          createdAt: createdAt || new Date().toISOString(),
+          contentHash,
+          summary: label,
+          source,
+          originVersionId: null,
+          plan: cloneValue(plan)
+        });
+      };
+
+      for (const storeName of ["versions", "auditEvents", "scenarios", "exportHistory"]) {
+        for (const incomingRecord of incomingCollections[storeName]) {
+          const localRecord = maps[storeName].get(incomingRecord.id);
+          if (!localRecord) {
+            stagePut(storeName, incomingRecord);
+            continue;
+          }
+          if (stableStringify(localRecord) === stableStringify(incomingRecord)) continue;
+          if (storeName === "scenarios" && preferIncomingRecord(localRecord, incomingRecord)) stagePut(storeName, incomingRecord);
+        }
+      }
+
+      for (const incomingCase of incomingCollections.cases) {
+        const localCase = maps.cases.get(incomingCase.id);
+        if (!localCase) {
+          stagePut("cases", incomingCase);
+          importedCases += 1;
+          continue;
+        }
+        if (localCase.contentHash === incomingCase.contentHash) {
+          if (preferIncomingRecord(localCase, incomingCase)) stagePut("cases", incomingCase);
+          continue;
+        }
+        const incomingDescendsFromLocal = incomingCase.plan?.parentContentHash === localCase.contentHash;
+        const localDescendsFromIncoming = localCase.plan?.parentContentHash === incomingCase.contentHash;
+        const incomingWins = incomingDescendsFromLocal || (!localDescendsFromIncoming && preferIncomingRecord(localCase, incomingCase));
+        const winner = incomingWins ? incomingCase : localCase;
+        const loser = incomingWins ? localCase : incomingCase;
+        await preservePlan(incomingCase.id, loser.plan, loser.contentHash, "Automatisch gesicherter Stand aus Geräteabgleich", loser.updatedAt);
+        if (!incomingDescendsFromLocal && !localDescendsFromIncoming) {
+          conflicts.push({
+            type: "case",
+            caseId: incomingCase.id,
+            displayName: incomingCase.displayName || localCase.displayName,
+            localHash: localCase.contentHash,
+            incomingHash: incomingCase.contentHash,
+            selected: incomingWins ? "incoming" : "local"
+          });
+        }
+        if (winner === incomingCase) {
+          stagePut("cases", incomingCase);
+          updatedCases += 1;
+        }
+      }
+
+      const incomingDrafts = new Map(incomingCollections.drafts.map((draft) => [draft.caseId || draft.id, draft]));
+      const draftCaseIds = new Set([...maps.drafts.keys(), ...incomingDrafts.keys()]);
+      for (const caseId of draftCaseIds) {
+        const localDraft = maps.drafts.get(caseId);
+        const incomingDraft = incomingDrafts.get(caseId);
+        const selectedDraft = !localDraft ? incomingDraft : !incomingDraft ? localDraft : preferIncomingRecord(localDraft, incomingDraft) ? incomingDraft : localDraft;
+        const selectedCase = maps.cases.get(caseId);
+        if (!selectedDraft || recordTimestamp(selectedDraft) <= recordTimestamp(selectedCase)) {
+          if (localDraft) stageDelete("drafts", caseId);
+          continue;
+        }
+        if (localDraft && incomingDraft && stableStringify(localDraft.plan) !== stableStringify(incomingDraft.plan)) {
+          const losingDraft = selectedDraft === incomingDraft ? localDraft : incomingDraft;
+          const losingHash = await calculateContentHash(losingDraft.plan);
+          await preservePlan(caseId, losingDraft.plan, losingHash, "Automatisch gesicherter Konfliktentwurf", losingDraft.updatedAt);
+          conflicts.push({ type: "draft", caseId, selected: selectedDraft === incomingDraft ? "incoming" : "local" });
+        }
+        if (selectedDraft === incomingDraft) stagePut("drafts", incomingDraft);
+      }
+
+      for (const incomingSetting of incomingCollections.settings) {
+        const localSetting = maps.settings.get(incomingSetting.key);
+        if (!localSetting || preferIncomingRecord(localSetting, incomingSetting)) stagePut("settings", incomingSetting);
+      }
+
+      for (const conflict of conflicts) {
+        const conflictKey = `${conflict.type}-${conflict.caseId}-${String(conflict.incomingHash || conflict.selected).slice(0, 16)}`;
+        if (maps.auditEvents.has(`merge-audit-${conflictKey}`)) continue;
+        stagePut("auditEvents", {
+          id: `merge-audit-${conflictKey}`,
+          caseId: conflict.caseId,
+          action: "sync.conflict.preserved",
+          summary: "Abweichender Gerätestand als wiederherstellbare Version gesichert",
+          metadata: cloneValue(conflict),
+          createdAt: new Date().toISOString()
+        });
+      }
+
+      for (const setting of [...maps.settings.values()]) {
+        const deletedAt = Date.parse(setting.value?.deletedAt || setting.updatedAt || "") || 0;
+        if (setting.key.startsWith("deletedCase:")) {
+          const caseId = setting.value?.caseId || setting.key.slice("deletedCase:".length);
+          const caseRecord = maps.cases.get(caseId);
+          if (caseRecord && deletedAt < recordTimestamp(caseRecord)) continue;
+          stageDelete("cases", caseId);
+          stageDelete("drafts", caseId);
+          for (const storeName of ["versions", "auditEvents", "scenarios", "exportHistory"]) {
+            for (const record of [...maps[storeName].values()]) if (record.caseId === caseId) stageDelete(storeName, record.id);
+          }
+          if (maps.settings.get("activeCaseId")?.value === caseId) stagePut("settings", { key: "activeCaseId", value: null, updatedAt: setting.updatedAt });
+        }
+        if (setting.key.startsWith("deletedScenario:")) {
+          const scenarioId = setting.value?.scenarioId || setting.key.slice("deletedScenario:".length);
+          const scenario = maps.scenarios.get(scenarioId);
+          if (!scenario || deletedAt >= recordTimestamp(scenario)) stageDelete("scenarios", scenarioId);
+        }
+        if (setting.key.startsWith("deletedExport:")) {
+          const exportId = setting.value?.exportId || setting.key.slice("deletedExport:".length);
+          const exportRecord = maps.exportHistory.get(exportId);
+          if (!exportRecord || deletedAt >= recordTimestamp(exportRecord)) stageDelete("exportHistory", exportId);
+        }
+      }
+
+      await this.runAtomic(STORE_NAMES, async (storage) => {
+        for (const storeName of STORE_NAMES) {
+          for (const key of deletes[storeName]) await storage.delete(storeName, key);
+          for (const record of writes[storeName].values()) await storage.put(storeName, record);
+        }
+      });
+      return { importedCases, updatedCases, conflicts, changed: STORE_NAMES.some((storeName) => writes[storeName].size || deletes[storeName].size) };
+    });
   }
 }
 
