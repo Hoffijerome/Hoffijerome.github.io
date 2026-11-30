@@ -1,0 +1,7 @@
+{
+    "applicationId":  "finanzplaner-lokal",
+    "name":  "3D - Finanzplaner",
+    "release":  "1.0.10",
+    "dataOrigin":  "jeweilige HTTPS-Webadresse",
+    "storage":  "IndexedDB im jeweiligen Browserprofil"
+}

@@ -1,0 +1,27 @@
+{
+  "name": "3D - Finanzplaner",
+  "short_name": "3D Finanzplaner",
+  "description": "Lokale Finanzplanung für den persönlichen Beraterbestand",
+  "lang": "de-DE",
+  "id": "./",
+  "start_url": "./?source=app",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "background_color": "#f4f7fb",
+  "theme_color": "#24384f",
+  "icons": [
+    {
+      "src": "./assets/3d-finanzplaner-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/3d-finanzplaner-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
