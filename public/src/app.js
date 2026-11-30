@@ -1,9 +1,10 @@
-import { MONTH_NAMES, calculateCashflow, calculatePlan, roundMoney, validatePlan } from "./calculation-engine.js?v=1.0.10";
-import { createCustomerPackage, verifyCustomerPackage } from "./cloud-package.js?v=1.0.10";
-import { calculateContentHash, createFinanceDataStore, stableStringify } from "./data-store.js?v=1.0.10";
-import { SyncConflictError, chooseSyncDirectory, listDirectoryCases, readCaseFromDirectory, supportsFolderSync, syncCaseToDirectory, writeWorkspaceBackup } from "./folder-sync.js?v=1.0.10";
-import { HOUSEHOLD_STARTER_AREAS, SAVINGS_HORIZONS, applyHouseholdTemplate, createHouseholdLine, defaultGroupForKind, getHouseholdTemplate, householdFamilyForKind, inferHouseholdTemplateId, savingsHorizonForLine, savingsSectionForHorizon, templatesForFamily } from "./household-categories.js?v=1.0.10";
-import { HOUSEHOLD_FREQUENCIES, analyzeHousehold, analyzeSavingsAllocation, createScheduledMonthlyValues, householdActualMode, householdLineSeries, householdScheduleLabel, inferHouseholdSchedule, normalizeHouseholdSchedule } from "./household-book.js?v=1.0.10";
+import { MONTH_NAMES, calculateCashflow, calculatePlan, roundMoney, validatePlan } from "./calculation-engine.js?v=1.1.0";
+import { createCustomerPackage, verifyCustomerPackage } from "./cloud-package.js?v=1.1.0";
+import { calculateContentHash, createFinanceDataStore, stableStringify } from "./data-store.js?v=1.1.0";
+import { SyncConflictError, chooseSyncDirectory, listDirectoryCases, readCaseFromDirectory, supportsFolderSync, syncCaseToDirectory, writeWorkspaceBackup } from "./folder-sync.js?v=1.1.0";
+import { HOUSEHOLD_STARTER_AREAS, SAVINGS_HORIZONS, applyHouseholdTemplate, createHouseholdLine, defaultGroupForKind, getHouseholdTemplate, householdFamilyForKind, inferHouseholdTemplateId, savingsHorizonForLine, savingsSectionForHorizon, templatesForFamily } from "./household-categories.js?v=1.1.0";
+import { HOUSEHOLD_FREQUENCIES, analyzeHousehold, analyzeSavingsAllocation, createScheduledMonthlyValues, householdActualMode, householdLineSeries, householdScheduleLabel, inferHouseholdSchedule, normalizeHouseholdSchedule } from "./household-book.js?v=1.1.0";
+import { OneDriveWorkspaceSync, isOneDriveConfigReady, normalizeOneDriveConfig } from "./onedrive-sync.js?v=1.1.0";
 
 const euro = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR", maximumFractionDigits: 0 });
 const euroPrecise = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR", maximumFractionDigits: 2 });
@@ -45,6 +46,13 @@ let syncDirectoryHandle = null;
 let remoteCaseRecords = [];
 let syncMessage = "Nicht verbunden";
 let advisorProfile = null;
+let oneDriveSync = null;
+let oneDriveSyncConfig = null;
+let oneDriveSyncState = null;
+let oneDriveSyncTimer = null;
+let oneDriveSyncPromise = null;
+let oneDriveSyncBusy = false;
+let oneDriveSyncMessage = "Noch kein Abgleich";
 
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
 function parseNumber(value) { return Number(String(value ?? "0").replace(",", ".")) || 0; }
@@ -283,7 +291,7 @@ function scheduleDraftSave() {
   const serialized = serializeComparablePlan(currentPlan);
   if (serialized === lastPersistedPlan) {
     draftSaveTimer = null;
-    dataStore.deleteDraft(currentPlan.caseVersionId).catch(() => {});
+    dataStore.deleteDraft(currentPlan.caseVersionId).then(() => scheduleOneDriveSync()).catch(() => {});
     setText("draft-status", "Alle Änderungen lokal geschützt");
     return;
   }
@@ -294,7 +302,7 @@ function scheduleDraftSave() {
     draftSaveTimer = null;
     setText("draft-status", "Entwurf wird gesichert …");
     draftSavePromise = dataStore.saveDraft(caseId, snapshot)
-      .then(() => setText("draft-status", "Entwurf automatisch gesichert"))
+      .then(() => { setText("draft-status", "Entwurf automatisch gesichert"); scheduleOneDriveSync(); })
       .catch((error) => { setText("draft-status", `Sicherungsfehler: ${error.message}`); throw error; })
       .finally(() => { draftSavePromise = null; });
   }, 650);
@@ -308,7 +316,7 @@ async function flushPendingDraft() {
     const snapshot = clone(currentPlan);
     if (serializeComparablePlan(snapshot) !== lastPersistedPlan) {
       setText("draft-status", "Entwurf wird gesichert …");
-      draftSavePromise = dataStore.saveDraft(caseId, snapshot);
+      draftSavePromise = dataStore.saveDraft(caseId, snapshot).then((record) => { scheduleOneDriveSync(); return record; });
     }
   }
   if (draftSavePromise) await draftSavePromise;
@@ -1942,6 +1950,7 @@ async function saveCustomerDialog() {
   closeModal("customer-editor-modal");
   await refreshRepositoryState();
   await openCase(saved.plan.caseVersionId, "customer");
+  scheduleOneDriveSync();
 }
 
 function openVersionCompare(versionId) {
@@ -2124,6 +2133,7 @@ async function deleteCurrentCase() {
   await openCase(nextCase.id, "customers");
   statusMessage = "Fiktive Kundenakte endgültig aus der lokalen Datenbank gelöscht";
   renderAll();
+  scheduleOneDriveSync();
 }
 
 async function archiveCurrentCase() {
@@ -2133,6 +2143,7 @@ async function archiveCurrentCase() {
   await refreshRepositoryState();
   statusMessage = record.archived ? "Fiktive Kundenakte reaktiviert" : "Fiktive Kundenakte archiviert";
   renderAll();
+  scheduleOneDriveSync();
 }
 
 function openRemovePartnerDialog() {
@@ -2164,6 +2175,7 @@ async function saveScenarioDialog() {
   closeModal("scenario-editor-modal");
   statusMessage = existing ? "Szenario mit aktuellen Annahmen aktualisiert" : "Szenario gespeichert";
   renderAll();
+  scheduleOneDriveSync();
 }
 
 async function applyScenario(scenarioId) {
@@ -2185,6 +2197,7 @@ async function duplicateScenario(scenarioId) {
   auditRecords = await dataStore.listAuditEvents(currentPlan.caseVersionId);
   statusMessage = "Szenario kopiert";
   renderAll();
+  scheduleOneDriveSync();
 }
 
 function openDeleteScenarioDialog(scenarioId) {
@@ -2235,6 +2248,182 @@ async function importWorkspaceFile(file) {
   if (result.conflicts.length) showSyncNotice(`<strong>Importkonflikt:</strong> ${result.conflicts.map((conflict) => escapeHtml(conflict.displayName || conflict.caseId)).join(", ")} wurde nicht überschrieben.`, "conflict");
   renderCustomers();
   setText("status", statusMessage);
+}
+
+function currentOneDriveConfig(config = {}) {
+  const bundledConfig = globalThis.FINANZPLANER_CLOUD_CONFIG || {};
+  return normalizeOneDriveConfig({ ...bundledConfig, ...config, redirectUri: "" }, globalThis.location);
+}
+
+function showOneDriveNotice(message, kind = "info") {
+  const notice = document.getElementById("onedrive-sync-notice");
+  if (!notice) return;
+  notice.hidden = false;
+  notice.className = `notice sync-${kind}`;
+  notice.innerHTML = message;
+}
+
+function renderOneDriveSyncState() {
+  const status = oneDriveSync?.getStatus() || { configured: isOneDriveConfigReady(oneDriveSyncConfig || {}), connected: false, redirectUri: currentOneDriveConfig(oneDriveSyncConfig || {}).redirectUri };
+  const statusLabel = oneDriveSyncBusy ? "Abgleich läuft" : status.connected ? "Aktiv" : status.configured ? "Bereit zur Anmeldung" : "Nicht eingerichtet";
+  const accountLabel = status.accountName || status.accountUsername || "Nicht angemeldet";
+  const lastSyncLabel = oneDriveSyncState?.synchronizedAt ? formatDateTime(oneDriveSyncState.synchronizedAt) : "Noch nie";
+  const lastResult = oneDriveSyncState?.synchronizedAt
+    ? `${oneDriveSyncState.uploaded ? "Cloud aktualisiert" : "Bereits aktuell"}${oneDriveSyncState.conflicts ? ` · ${oneDriveSyncState.conflicts} Stand gesichert` : ""}`
+    : oneDriveSyncMessage;
+  setText("onedrive-summary-status", statusLabel);
+  setText("onedrive-summary-account", accountLabel);
+  setText("onedrive-summary-last", oneDriveSyncState?.synchronizedAt ? `Zuletzt ${lastSyncLabel}` : oneDriveSyncMessage);
+  setText("onedrive-account-name", accountLabel);
+  setText("onedrive-account-username", status.accountUsername || "–");
+  setText("onedrive-last-sync", lastSyncLabel);
+  setText("onedrive-last-result", lastResult);
+  const recordStatus = document.getElementById("onedrive-record-status");
+  if (recordStatus) {
+    recordStatus.className = `record-status ${oneDriveSyncBusy ? "syncing" : status.connected ? "active" : "inactive"}`;
+    recordStatus.innerHTML = `<i></i> ${statusLabel}`;
+  }
+  const signInButton = document.querySelector('[data-action="onedrive-sign-in"]');
+  const syncButton = document.querySelector('[data-action="onedrive-sync-now"]');
+  const signOutButton = document.querySelector('[data-action="onedrive-sign-out"]');
+  if (signInButton) { signInButton.disabled = oneDriveSyncBusy; signInButton.textContent = status.connected ? "Microsoft-Konto wechseln" : "Mit Microsoft verbinden"; }
+  if (syncButton) syncButton.disabled = oneDriveSyncBusy || !status.connected;
+  if (signOutButton) signOutButton.disabled = oneDriveSyncBusy || !status.connected;
+  const clientIdInput = document.getElementById("onedrive-client-id");
+  const tenantIdInput = document.getElementById("onedrive-tenant-id");
+  const redirectInput = document.getElementById("onedrive-redirect-uri");
+  if (clientIdInput && document.activeElement !== clientIdInput) clientIdInput.value = oneDriveSyncConfig?.clientId || "";
+  if (tenantIdInput && document.activeElement !== tenantIdInput) tenantIdInput.value = oneDriveSyncConfig?.tenantId || "organizations";
+  if (redirectInput) redirectInput.value = status.redirectUri || currentOneDriveConfig(oneDriveSyncConfig || {}).redirectUri;
+}
+
+async function initializeOneDriveSync({ syncOnStart = false } = {}) {
+  const storedConfig = await dataStore.getSetting("oneDriveSyncConfig", {});
+  oneDriveSyncConfig = currentOneDriveConfig(storedConfig);
+  oneDriveSyncState = await dataStore.getSetting("oneDriveSyncState", null);
+  oneDriveSync = new OneDriveWorkspaceSync({ dataStore });
+  try {
+    const status = await oneDriveSync.initialize(oneDriveSyncConfig);
+    if (syncOnStart && status.connected && navigator.onLine !== false) {
+      oneDriveSyncBusy = true;
+      oneDriveSyncMessage = "OneDrive wird beim Start abgeglichen …";
+      const result = await oneDriveSync.sync();
+      oneDriveSyncState = result;
+      oneDriveSyncMessage = result.conflicts ? "Abgleich abgeschlossen; abweichender Stand wurde bewahrt" : "OneDrive-Abgleich abgeschlossen";
+    } else if (status.connected) oneDriveSyncMessage = "Microsoft-Konto verbunden";
+    else if (status.configured) oneDriveSyncMessage = "Einmal mit Microsoft anmelden";
+    else oneDriveSyncMessage = "Einmalige Einrichtung erforderlich";
+  } catch (error) {
+    oneDriveSyncMessage = error?.code === "interaction_required" ? "Microsoft-Anmeldung erneuern" : `Cloud-Abgleich pausiert: ${error.message}`;
+  } finally {
+    oneDriveSyncBusy = false;
+  }
+}
+
+async function saveOneDriveConfig() {
+  const candidate = currentOneDriveConfig({
+    clientId: document.getElementById("onedrive-client-id")?.value,
+    tenantId: document.getElementById("onedrive-tenant-id")?.value
+  });
+  if (!isOneDriveConfigReady(candidate)) {
+    showOneDriveNotice("Bitte eine gültige Microsoft Anwendungs-ID eintragen. Diese wird einmalig bei Microsoft Entra für den Finanzplaner angelegt.", "conflict");
+    return;
+  }
+  oneDriveSyncConfig = candidate;
+  await dataStore.setSetting("oneDriveSyncConfig", oneDriveSyncConfig);
+  await initializeOneDriveSync();
+  oneDriveSyncMessage = "Einrichtung gespeichert · Microsoft-Anmeldung ist bereit";
+  showOneDriveNotice("Einrichtung gespeichert. Jetzt kann das persönliche Microsoft-Konto verbunden werden.", "success");
+  renderOneDriveSyncState();
+}
+
+async function runOneDriveSync({ interactive = false, reloadCurrentCase = false, silent = false } = {}) {
+  if (oneDriveSyncPromise) return oneDriveSyncPromise;
+  if (!oneDriveSync?.getStatus().connected) {
+    if (!silent) showOneDriveNotice("Bitte zuerst das persönliche Microsoft-Konto verbinden.", "conflict");
+    return null;
+  }
+  clearTimeout(oneDriveSyncTimer);
+  oneDriveSyncTimer = null;
+  oneDriveSyncBusy = true;
+  oneDriveSyncMessage = "Sicherer OneDrive-Abgleich läuft …";
+  renderOneDriveSyncState();
+  oneDriveSyncPromise = (async () => {
+    if (currentPlan) await flushPendingDraft();
+    const result = await oneDriveSync.sync({ interactive, onProgress: (phase) => {
+      oneDriveSyncMessage = phase === "upload" ? "Änderungen werden zu OneDrive übertragen …" : phase === "retry" ? "Neuer Cloud-Stand erkannt · Abgleich wird wiederholt …" : "OneDrive wird geprüft …";
+      renderOneDriveSyncState();
+    } });
+    oneDriveSyncState = result;
+    oneDriveSyncMessage = result.mergeResult.conflicts.length ? "Abgleich abgeschlossen · abweichender Stand wurde als Version bewahrt" : "Alle Geräte sind auf demselben Stand";
+    if (reloadCurrentCase && currentPlan?.caseVersionId) {
+      const record = await dataStore.getCase(currentPlan.caseVersionId);
+      if (record) {
+        const draft = await dataStore.getDraft(record.id);
+        const useDraft = draft && String(draft.updatedAt || "") > String(record.updatedAt || "");
+        currentPlan = normalizePlan(useDraft ? draft.plan : record.plan);
+        currentRecordHash = record.contentHash;
+        lastPersistedPlan = serializeComparablePlan(record.plan);
+      }
+      await refreshRepositoryState();
+    }
+    if (!silent) {
+      const conflictText = result.mergeResult.conflicts.length ? ` ${result.mergeResult.conflicts.length} abweichende(r) Stand/Stände wurden zusätzlich als Version gesichert.` : "";
+      showOneDriveNotice(`OneDrive-Abgleich abgeschlossen.${conflictText}`, result.mergeResult.conflicts.length ? "conflict" : "success");
+    }
+    statusMessage = "OneDrive-Abgleich abgeschlossen";
+    if (reloadCurrentCase) renderAll(); else { renderOneDriveSyncState(); setText("status", statusMessage); }
+    return result;
+  })().catch((error) => {
+    oneDriveSyncMessage = error?.code === "interaction_required" ? "Microsoft-Anmeldung erneuern" : `Abgleich pausiert: ${error.message}`;
+    if (!silent) showOneDriveNotice(escapeHtml(oneDriveSyncMessage), "conflict");
+    throw error;
+  }).finally(() => {
+    oneDriveSyncBusy = false;
+    oneDriveSyncPromise = null;
+    renderOneDriveSyncState();
+  });
+  return oneDriveSyncPromise;
+}
+
+function scheduleOneDriveSync(delay = 4000) {
+  if (!oneDriveSync?.getStatus().connected || oneDriveSyncBusy || navigator.onLine === false) return;
+  clearTimeout(oneDriveSyncTimer);
+  oneDriveSyncTimer = setTimeout(() => {
+    oneDriveSyncTimer = null;
+    runOneDriveSync({ silent: true }).catch(() => {});
+  }, delay);
+}
+
+async function connectOneDrive() {
+  if (!isOneDriveConfigReady(oneDriveSyncConfig || {})) {
+    const details = document.querySelector(".cloud-config-disclosure");
+    if (details) details.open = true;
+    showOneDriveNotice("Vor der ersten Anmeldung muss die Microsoft Anwendungs-ID einmalig eingetragen werden.", "conflict");
+    return;
+  }
+  oneDriveSyncBusy = true;
+  renderOneDriveSyncState();
+  try {
+    await oneDriveSync.signIn();
+    oneDriveSyncMessage = "Microsoft-Konto verbunden";
+  } finally {
+    oneDriveSyncBusy = false;
+  }
+  await runOneDriveSync({ interactive: true, reloadCurrentCase: true });
+}
+
+async function disconnectOneDrive() {
+  oneDriveSyncBusy = true;
+  renderOneDriveSyncState();
+  try {
+    await oneDriveSync?.signOut();
+    oneDriveSyncMessage = "Microsoft-Verbindung auf diesem Gerät gelöst";
+    showOneDriveNotice("Die Verbindung wurde nur auf diesem Gerät gelöst. Die OneDrive-Sicherungsdatei bleibt erhalten.", "success");
+  } finally {
+    oneDriveSyncBusy = false;
+    renderOneDriveSyncState();
+  }
 }
 
 function renderSyncState() {
@@ -2463,6 +2652,7 @@ function renderAll() {
   renderScenarios();
   renderExportHistory();
   renderSyncState();
+  renderOneDriveSyncState();
   renderAdvisorProfile();
   renderValidationStatus();
   ensureMenuButton();
@@ -2532,6 +2722,7 @@ async function saveLocal() {
   statusMessage = `Lokal gespeichert · Version ${currentPlan.versionNumber}`;
   renderAll();
   setText("draft-status", "Gespeicherte Version · kein offener Entwurf");
+  scheduleOneDriveSync();
 }
 
 function downloadFile(filename, content, mimeType) {
@@ -2931,6 +3122,12 @@ function bindEvents() {
     setText("status", statusMessage);
     event.preventDefault();
   });
+  window.addEventListener("online", () => scheduleOneDriveSync(300));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushPendingDraft().then(() => runOneDriveSync({ silent: true })).catch(() => {});
+    } else scheduleOneDriveSync(800);
+  });
   document.addEventListener("input", handleInput);
   document.addEventListener("dragstart", (event) => {
     const handle = event.target.closest?.("[data-drag-income]");
@@ -3090,6 +3287,7 @@ function bindEvents() {
       await refreshRepositoryState();
       statusMessage = `Version wiederhergestellt · neuer Stand v${currentPlan.versionNumber}`;
       renderAll();
+      scheduleOneDriveSync();
       return;
     }
     const applyScenarioButton = event.target.closest("[data-apply-scenario]");
@@ -3108,6 +3306,7 @@ function bindEvents() {
       closeModal("scenario-delete-modal");
       statusMessage = "Szenario gelöscht";
       renderAll();
+      scheduleOneDriveSync();
       return;
     }
     const downloadExportButton = event.target.closest("[data-download-export]");
@@ -3151,6 +3350,10 @@ function bindEvents() {
     if (action === "version-compare-close") { closeModal("version-compare-modal"); return; }
     if (action === "version-restore-cancel") { closeModal("version-restore-modal"); return; }
     if (action === "export-workspace") { await exportWorkspaceBackup(); return; }
+    if (action === "onedrive-save-config") { await saveOneDriveConfig(); return; }
+    if (action === "onedrive-sign-in") { await connectOneDrive(); return; }
+    if (action === "onedrive-sync-now") { await runOneDriveSync({ interactive: true, reloadCurrentCase: true }); return; }
+    if (action === "onedrive-sign-out") { await disconnectOneDrive(); return; }
     if (action === "connect-sync-folder") { await connectSyncFolder(); return; }
     if (action === "sync-current-case") { await syncCurrentCase(); return; }
     if (action === "restore-current-case") { await inspectRemoteCase(); return; }
@@ -3329,6 +3532,7 @@ async function start() {
   });
   await dataStore.initialize();
   databaseReady = true;
+  await initializeOneDriveSync({ syncOnStart: true });
   advisorProfile = await dataStore.getSetting("advisorProfile", null);
   if (!advisorProfile) {
     advisorProfile = { installationId: globalThis.crypto?.randomUUID?.() || `installation-${Date.now()}`, displayName: "Lokaler Berater", organization: "", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
@@ -3348,6 +3552,7 @@ async function start() {
   const draft = await dataStore.getDraft(activeRecord.id);
   const useDraft = draft && String(draft.updatedAt || "") > String(activeRecord.updatedAt || "");
   const persistedPlan = normalizePlan(activeRecord.plan);
+  currentRecordHash = activeRecord.contentHash || null;
   currentPlan = normalizePlan(useDraft ? draft.plan : persistedPlan);
   lastPersistedPlan = serializeComparablePlan(persistedPlan);
   syncDirectoryHandle = await dataStore.getSetting("syncDirectoryHandle", null);

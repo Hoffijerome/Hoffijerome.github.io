@@ -1,4 +1,4 @@
-3D - Finanzplaner Web V1.0.10
+3D - Finanzplaner Web V1.1.0
 Erstellt: 30.11.2026
 Betrieb: statischer HTTPS-Webspace
-Datenspeicher: lokales Browserprofil
+Datenspeicher: lokales Browserprofil + persönlicher OneDrive-App-Ordner
